@@ -168,6 +168,11 @@ target_link_libraries (${PROJECT_NAME}
     Qt6::StateMachine
 )
 
+# Гарантируем установку заголовков и libqtsingleapplication.a до параллельной компиляции main.cpp
+add_dependencies(${PROJECT_NAME}
+    qt-solutions-${qt-solutions-TAG}
+)
+
 if(UNIX)
     target_link_libraries(${PROJECT_NAME}
         Threads::Threads
