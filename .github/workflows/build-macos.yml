@@ -1,0 +1,111 @@
+name: Build macOS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install cmake pkg-config qt@6 openconnect gnutls spdlog dylibbundler
+          VPNC_SCRIPT="$(dirname "$(which openconnect)")/../etc/vpnc/vpnc-script"
+          if [ ! -f "$VPNC_SCRIPT" ]; then
+            echo "ERROR: vpnc-script not found at $VPNC_SCRIPT"
+            exit 1
+          fi
+          echo "Found vpnc-script at: $VPNC_SCRIPT"
+
+      - name: Configure and build Release
+        run: |
+          QT6_PREFIX="$(brew --prefix qt@6)"
+          BREW_PREFIX="$(brew --prefix)"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQt6_DIR="${QT6_PREFIX}/lib/cmake/Qt6" \
+            -DCMAKE_PREFIX_PATH="${QT6_PREFIX};${BREW_PREFIX}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake --build build --config Release --parallel
+
+      - name: Bundle Qt and Homebrew libraries, verify, and ad-hoc sign
+        run: |
+          QT6_PREFIX="$(brew --prefix qt@6)"
+          BREW_PREFIX="$(brew --prefix)"
+          APP="build/bin/OpenConnect-GUI.app"
+          test -d "$APP"
+          test -f "$APP/Contents/Resources/vpnc-script"
+          chmod +x "$APP/Contents/Resources/vpnc-script"
+
+          # 1. Deploy Qt6 frameworks and macOS plugins first so dylibbundler skips Qt
+          "${QT6_PREFIX}/bin/macdeployqt" "$APP" -verbose=2
+
+          # 2. Bundle libopenconnect, libgnutls, spdlog/fmt and all transitive Homebrew dylibs
+          dylibbundler -od -b \
+            -x "$APP/Contents/MacOS/OpenConnect-GUI" \
+            -d "$APP/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks/" \
+            -s "${BREW_PREFIX}/lib"
+
+          # 3. Verify no /opt/homebrew or /usr/local dylib references remain
+          LEAKED=""
+          for f in "$APP/Contents/MacOS/OpenConnect-GUI" "$APP"/Contents/Frameworks/*.dylib; do
+            [ -f "$f" ] || continue
+            HITS=$(otool -L "$f" | tail -n +2 | grep -E '(/opt/homebrew/|/usr/local/)' || true)
+            if [ -n "$HITS" ]; then
+              echo "ERROR: Unbundled Homebrew dependency in $f:"
+              echo "$HITS"
+              LEAKED=1
+            fi
+          done
+          if [ -n "$LEAKED" ]; then
+            exit 1
+          fi
+
+          # 4. Ad-hoc sign (required on Apple Silicon macOS)
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Create DMG
+        run: |
+          DMG_NAME="OpenConnect-GUI-1.6.2-macos-${{ matrix.arch }}.dmg"
+          rm -rf dmg_staging "$DMG_NAME"
+          mkdir -p dmg_staging
+          cp -R "build/bin/OpenConnect-GUI.app" dmg_staging/
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "OpenConnect-GUI 1.6.2" \
+            -srcfolder dmg_staging \
+            -ov -format UDZO \
+            "$DMG_NAME"
+          ls -lh "$DMG_NAME"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenConnect-GUI-1.6.2-macos-${{ matrix.arch }}
+          path: OpenConnect-GUI-1.6.2-macos-${{ matrix.arch }}.dmg
+          retention-days: 30
